@@ -1,43 +1,109 @@
 const SUPABASE_URL = "https://lwggwlwkhoyqvgullkjq.supabase.co";
 const SUPABASE_ANON_KEY = "sb_publishable_00t0tenjKd9V4yS-HtgW9g_CK1LoCai";
 
-const supabaseClient = window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
+let supabaseClient = null;
+try {
+    if (window.supabase) {
+        supabaseClient = window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
+    }
+} catch (e) {
+    console.error("Supabase init error:", e);
+}
 
 let productionData = [];
 let adjustmentMap = {}; 
+let processMasterMap = {}; // XLOOKUP mapping: { "RAW_PROCESS_LOWER": "CLEAN_PROCESS" }
 
 let dailyChartInstance = null;
 let hourlyChartInstance = null;
 const SHIFT_HOURS = [7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 0, 1, 2, 3, 4, 5, 6];
+
+// Clean process string: remove [R], [A], (R), (A) automatically if not found in XLOOKUP
+function cleanProcessName(rawProc) {
+    if (!rawProc) return "";
+    const trimmed = String(rawProc).trim();
+    const key = trimmed.toLowerCase();
+    
+    // 1. Check XLOOKUP Master Map first
+    if (processMasterMap[key]) {
+        return processMasterMap[key];
+    }
+    
+    // 2. Fallback: Automatically strip [R], [A], (R), (A) tags
+    return trimmed.replace(/\s*[\[\(][RAra][\]\)]\s*/g, ' ').replace(/\s+/g, ' ').trim();
+}
+
+// Universal File Reader (Supports .xlsx, .xls, .csv + Excel Serial Dates)
+function parseFileToRows(file, callback) {
+    const fileName = file.name.toLowerCase();
+    if (fileName.endsWith('.xlsx') || fileName.endsWith('.xls')) {
+        const reader = new FileReader();
+        reader.onload = function(e) {
+            try {
+                const data = new Uint8Array(e.target.result);
+                const workbook = XLSX.read(data, { type: 'array', cellDates: false });
+                const firstSheet = workbook.Sheets[workbook.SheetNames[0]];
+                // Use raw: true so we can accurately decode Excel numeric date serials
+                const rows = XLSX.utils.sheet_to_json(firstSheet, { header: 1, raw: true, defval: '' });
+                callback(rows);
+            } catch (err) {
+                alert("Excel file read error: " + err.message);
+            }
+        };
+        reader.readAsArrayBuffer(file);
+    } else {
+        Papa.parse(file, {
+            complete: (res) => callback(res.data),
+            error: (err) => alert("CSV read error: " + err.message)
+        });
+    }
+}
 
 window.addEventListener('DOMContentLoaded', async () => {
     await loadFromCloud();
 
     document.getElementById('prodFileInput').addEventListener('change', (e) => {
         if (e.target.files[0]) {
-            updateStatus("⏳ Uploading & Saving Production Data...");
-            Papa.parse(e.target.files[0], { complete: (res) => handleProductionUpload(res.data) });
+            updateStatus("⏳ Processing Procedure Tracker...");
+            parseFileToRows(e.target.files[0], (rows) => handleProductionUpload(rows));
+            e.target.value = '';
         }
     });
 
     document.getElementById('adjFileInput').addEventListener('change', (e) => {
         if (e.target.files[0]) {
-            updateStatus("⏳ Uploading & Saving Adjustments Data...");
-            Papa.parse(e.target.files[0], { complete: (res) => handleAdjustmentsUpload(res.data) });
+            updateStatus("⏳ Processing Adjustments Summary...");
+            parseFileToRows(e.target.files[0], (rows) => handleAdjustmentsUpload(rows));
+            e.target.value = '';
+        }
+    });
+
+    document.getElementById('masterFileInput').addEventListener('change', (e) => {
+        if (e.target.files[0]) {
+            updateStatus("⏳ Processing XLOOKUP Master File...");
+            parseFileToRows(e.target.files[0], (rows) => handleMasterUpload(rows));
+            e.target.value = '';
         }
     });
 
     document.getElementById('clearDataBtn').addEventListener('click', async () => {
-        if (confirm("Kya aap sach mein Supabase cloud se is dashboard ka saara data delete karna chahte hain?")) {
-            updateStatus("🗑️ Clearing Cloud Data...");
-            await supabaseClient.from('leixir_lab_store').upsert([
-                { id: 'production', payload: [] },
-                { id: 'adjustments', payload: {} }
-            ]);
+        if (confirm("Kya aap sach mein cloud aur local se saara data reset karna chahte hain?")) {
             productionData = [];
             adjustmentMap = {};
+            processMasterMap = {};
+            localStorage.removeItem('leixir_prod');
+            localStorage.removeItem('leixir_adj');
+            localStorage.removeItem('leixir_master');
+            
+            if (supabaseClient) {
+                await supabaseClient.from('leixir_lab_store').upsert([
+                    { id: 'production', payload: [] },
+                    { id: 'adjustments', payload: {} },
+                    { id: 'master', payload: {} }
+                ]);
+            }
             refreshFiltersAndUI();
-            updateStatus("✅ Cloud Data Cleared!");
+            updateStatus("✅ All Data Cleared!");
         }
     });
 
@@ -50,7 +116,24 @@ function updateStatus(msg) {
     document.getElementById('syncStatus').textContent = msg;
 }
 
+// Load from Supabase (with LocalStorage backup so dashboard NEVER breaks)
 async function loadFromCloud() {
+    // Load local backup first for instant display
+    try {
+        const localProd = localStorage.getItem('leixir_prod');
+        const localAdj = localStorage.getItem('leixir_adj');
+        const localMaster = localStorage.getItem('leixir_master');
+        if (localProd) productionData = JSON.parse(localProd);
+        if (localAdj) adjustmentMap = JSON.parse(localAdj);
+        if (localMaster) processMasterMap = JSON.parse(localMaster);
+        if (productionData.length > 0) refreshFiltersAndUI();
+    } catch (e) {}
+
+    if (!supabaseClient) {
+        updateStatus("⚠️ Offline Mode (Supabase library not loaded)");
+        return;
+    }
+
     try {
         const { data, error } = await supabaseClient
             .from('leixir_lab_store')
@@ -58,105 +141,242 @@ async function loadFromCloud() {
 
         if (error) throw error;
 
-        if (data) {
+        if (data && data.length > 0) {
             data.forEach(row => {
-                if (row.id === 'production' && Array.isArray(row.payload)) {
-                    productionData = row.payload;
-                }
-                if (row.id === 'adjustments' && row.payload) {
-                    adjustmentMap = row.payload;
-                }
+                if (row.id === 'production' && Array.isArray(row.payload)) productionData = row.payload;
+                if (row.id === 'adjustments' && row.payload) adjustmentMap = row.payload;
+                if (row.id === 'master' && row.payload) processMasterMap = row.payload;
             });
+            localStorage.setItem('leixir_prod', JSON.stringify(productionData));
+            localStorage.setItem('leixir_adj', JSON.stringify(adjustmentMap));
+            localStorage.setItem('leixir_master', JSON.stringify(processMasterMap));
         }
 
         refreshFiltersAndUI();
-        updateStatus(`✅ Supabase Synced (${productionData.length} records loaded)`);
+        updateStatus(`✅ Cloud Synced (${productionData.length} records | ${Object.keys(processMasterMap).length} XLOOKUP rules)`);
     } catch (error) {
         console.error("Supabase Load Error:", error);
-        updateStatus("❌ Supabase Config / Table Check Karein (Error loading data)");
+        updateStatus(`⚠️ Local Mode Active (Supabase Error: ${error.message || 'Check SQL Table'})`);
+        refreshFiltersAndUI();
     }
 }
 
-async function handleProductionUpload(rows) {
-    const uniqueMap = new Map();
+// Parse Excel Serial Date OR String Date
+function parseFlexibleDate(val) {
+    if (val === null || val === undefined || val === '') return null;
+    
+    // If Excel numeric serial date (e.g., 45651.35416)
+    if (typeof val === 'number') {
+        const utcDays = Math.floor(val - 25569);
+        const utcValue = utcDays * 86400;
+        const dateInfo = new Date(utcValue * 1000);
+        const fractionalDay = val - Math.floor(val) + 0.0000001;
+        let totalSeconds = Math.floor(86400 * fractionalDay);
+        const seconds = totalSeconds % 60;
+        totalSeconds -= seconds;
+        const hours = Math.floor(totalSeconds / (60 * 60));
+        const minutes = Math.floor(totalSeconds / 60) % 60;
+        return new Date(dateInfo.getUTCFullYear(), dateInfo.getUTCMonth(), dateInfo.getUTCDate(), hours, minutes, seconds);
+    }
+
+    const str = String(val).trim();
+    // Handle DD-MM-YYYY HH:MM:SS or DD/MM/YYYY HH:MM:SS
+    const dmyMatch = str.match(/^(\d{1,2})[-/](\d{1,2})[-/](\d{4})(?:\s+(\d{1,2}):(\d{1,2})(?::(\d{1,2}))?)?/);
+    if (dmyMatch) {
+        const day = parseInt(dmyMatch[1], 10);
+        const month = parseInt(dmyMatch[2], 10) - 1;
+        const year = parseInt(dmyMatch[3], 10);
+        const hr = parseInt(dmyMatch[4] || '0', 10);
+        const min = parseInt(dmyMatch[5] || '0', 10);
+        const sec = parseInt(dmyMatch[6] || '0', 10);
+        if (day > 12 || str.includes('-')) {
+            const dt = new Date(year, month, day, hr, min, sec);
+            if (!isNaN(dt.getTime())) return dt;
+        }
+    }
+
+    let dt = new Date(str.replace(' ', 'T'));
+    if (!isNaN(dt.getTime())) return dt;
+
+    dt = new Date(str);
+    if (!isNaN(dt.getTime())) return dt;
+
+    return null;
+}
+
+// Handle XLOOKUP / Process Master Upload (Col A = Raw Process with [R]/[A], Col B = Clean Process)
+async function handleMasterUpload(rows) {
+    let count = 0;
+    for (let i = 0; i < rows.length; i++) {
+        const row = rows[i];
+        if (!row || row.length < 2) continue;
+        const rawProc = String(row[0] || '').trim();
+        const cleanProc = String(row[1] || '').trim();
+        if (!rawProc || !cleanProc) continue;
+        if (rawProc.toLowerCase() === 'procedure' || rawProc.toLowerCase() === 'process') continue;
+
+        processMasterMap[rawProc.toLowerCase()] = cleanProc;
+        count++;
+    }
+
+    // Re-apply XLOOKUP cleaning on existing productionData
     productionData.forEach(item => {
-        uniqueMap.set(item.uid, item);
+        const raw = item.rawProcedure || item.procedure;
+        item.procedure = cleanProcessName(raw);
     });
 
-    for (let i = 2; i < rows.length; i++) {
+    localStorage.setItem('leixir_master', JSON.stringify(processMasterMap));
+    localStorage.setItem('leixir_prod', JSON.stringify(productionData));
+
+    refreshFiltersAndUI();
+    updateStatus(`✅ XLOOKUP Updated (${count} rules)! Syncing to Cloud...`);
+
+    if (supabaseClient) {
+        const { error } = await supabaseClient.from('leixir_lab_store').upsert([
+            { id: 'master', payload: processMasterMap },
+            { id: 'production', payload: productionData }
+        ]);
+        if (error) {
+            updateStatus(`⚠️ Saved Locally (Cloud sync error: ${error.message})`);
+        } else {
+            updateStatus(`✅ XLOOKUP & Production Synced to Supabase! (${count} rules)`);
+        }
+    }
+}
+
+// Handle Procedure Tracker Upload (Auto-detects columns even if layout shifts slightly)
+async function handleProductionUpload(rows) {
+    if (!rows || rows.length === 0) {
+        alert("File empty hai!");
+        return;
+    }
+
+    // Default column indices for Procedure Tracker:
+    // Col A(0)=Procedure, Col B(1)=Booked Off, Col C(2)=Department, Col E(4)=Tech Name, Col F(5)=Case ID, Col K(10)=Units
+    let colProc = 0, colDate = 1, colDept = 2, colTech = 4, colCase = 5, colUnits = 10;
+    let startRow = 0;
+
+    // Auto-detect header row if present
+    for (let r = 0; r < Math.min(10, rows.length); r++) {
+        const rowStr = rows[r].map(c => String(c || '').toLowerCase().trim());
+        if (rowStr.includes('procedure') || rowStr.includes('booked off') || rowStr.includes('department')) {
+            startRow = r + 1;
+            rowStr.forEach((h, idx) => {
+                if (h === 'procedure' || h === 'process') colProc = idx;
+                else if (h.includes('booked') || h.includes('date') || h.includes('time')) colDate = idx;
+                else if (h.includes('dept') || h.includes('department')) colDept = idx;
+                else if (h.includes('tech') || h.includes('employee') || h.includes('name')) colTech = idx;
+                else if (h.includes('case')) colCase = idx;
+                else if (h.includes('unit') || h.includes('qty')) colUnits = idx;
+            });
+            break;
+        }
+    }
+
+    const uniqueMap = new Map();
+    productionData.forEach(item => uniqueMap.set(item.uid, item));
+
+    let addedCount = 0;
+    for (let i = startRow; i < rows.length; i++) {
         const row = rows[i];
-        if (!row || row.length < 11) continue;
+        if (!row || row.length <= Math.max(colProc, colDate, colTech)) continue;
 
-        const procedure = (row[0] || '').trim();
-        const bookedOffStr = (row[1] || '').trim();
-        const dept = (row[2] || '').trim();
-        const techName = (row[4] || '').trim();
-        const caseId = (row[5] || '').trim();
-        const units = parseFloat(row[10]) || 0;
+        const rawProcedure = String(row[colProc] || '').trim();
+        const bookedOffVal = row[colDate];
+        const dept = String(row[colDept] || '').trim();
+        const techName = String(row[colTech] || '').trim();
+        const caseId = String(row[colCase] || i).trim();
+        const units = parseFloat(row[colUnits]) || 0;
 
-        if (!bookedOffStr || !techName) continue;
+        if (!bookedOffVal || !techName || !rawProcedure) continue;
+        if (rawProcedure.toLowerCase() === 'procedure') continue;
 
-        const dt = new Date(bookedOffStr.replace(' ', 'T'));
-        if (isNaN(dt.getTime())) continue;
+        const dt = parseFlexibleDate(bookedOffVal);
+        if (!dt) continue;
 
+        // 07:00 AM to Next Day 06:59 AM Shift Logic
         const shiftDateObj = new Date(dt);
         if (dt.getHours() < 7) {
             shiftDateObj.setDate(shiftDateObj.getDate() - 1);
         }
-        const shiftDateStr = shiftDateObj.toISOString().split('T')[0];
+        const year = shiftDateObj.getFullYear();
+        const month = String(shiftDateObj.getMonth() + 1).padStart(2, '0');
+        const day = String(shiftDateObj.getDate()).padStart(2, '0');
+        const shiftDateStr = `${year}-${month}-${day}`;
 
-        const uid = `${caseId}_${procedure}_${bookedOffStr}_${techName}`;
+        const cleanedProcedure = cleanProcessName(rawProcedure);
+        const uid = `${caseId}_${rawProcedure}_${dt.getTime()}_${techName}`;
+
         uniqueMap.set(uid, {
             uid,
-            procedure,
+            rawProcedure,
+            procedure: cleanedProcedure,
             dept,
             techName,
             units,
             hour: dt.getHours(),
             shiftDate: shiftDateStr
         });
+        addedCount++;
+    }
+
+    if (addedCount === 0) {
+        alert("File mein valid records nahi mile! Check karein ki Col A mein Procedure, Col B mein Date/Time, Col E mein Technician aur Col K mein Units hain.");
+        updateStatus("⚠️ No valid rows found in file");
+        return;
     }
 
     productionData = Array.from(uniqueMap.values());
+    localStorage.setItem('leixir_prod', JSON.stringify(productionData));
+    refreshFiltersAndUI();
+    updateStatus(`✅ Loaded ${addedCount} rows! Saving to Supabase...`);
 
-    const { error } = await supabaseClient
-        .from('leixir_lab_store')
-        .upsert({ id: 'production', payload: productionData });
+    if (supabaseClient) {
+        const { error } = await supabaseClient
+            .from('leixir_lab_store')
+            .upsert({ id: 'production', payload: productionData });
 
-    if (error) {
-        alert("Supabase save error: " + error.message);
-        updateStatus("❌ Save Failed");
-    } else {
-        refreshFiltersAndUI();
-        updateStatus(`✅ Saved to Supabase! Total Records: ${productionData.length}`);
+        if (error) {
+            updateStatus(`⚠️ Saved Locally (${productionData.length} records) - Cloud Error: ${error.message}`);
+        } else {
+            updateStatus(`✅ Saved to Supabase! Total Records: ${productionData.length}`);
+        }
     }
 }
 
+// Handle Adjustments Summary Upload (Headerless format)
 async function handleAdjustmentsUpload(rows) {
     let currentEmp = null;
     const newAdj = {};
+    let empCount = 0;
 
     for (let i = 0; i < rows.length; i++) {
         const row = rows[i];
         if (!row || row.length === 0) continue;
 
-        const colA = (row[0] || '').trim();
-        const colB = (row[1] || '').trim();
-        const colC = (row[2] || '').trim();
+        const colA = String(row[0] || '').trim();
+        const colB = String(row[1] || '').trim();
+        const colC = String(row[2] || '').trim();
 
         if (colA.startsWith('Powered by') || colA === '') continue;
 
+        // Employee Name Header Row (Col A has Name, Col B & C are empty)
         if (colA !== '' && colB === '' && colC === '') {
             currentEmp = colA;
-            if (!newAdj[currentEmp]) newAdj[currentEmp] = { units: 0, uta: 0 };
+            if (!newAdj[currentEmp]) {
+                newAdj[currentEmp] = { units: 0, uta: 0 };
+                empCount++;
+            }
             continue;
         }
 
+        // Blank/Total row after adjustment reasons (Col A & B are numeric, Col C is empty) -> Skip
         if (currentEmp && !isNaN(parseFloat(colA)) && !isNaN(parseFloat(colB)) && colC === '') {
             currentEmp = null;
             continue;
         }
 
+        // Adjustment reason row -> Add Col B (Units) & Col C (UTA)
         if (currentEmp && colA !== '' && !isNaN(parseFloat(colB))) {
             newAdj[currentEmp].units += parseFloat(colB) || 0;
             newAdj[currentEmp].uta += parseFloat(colC) || 0;
@@ -172,16 +392,20 @@ async function handleAdjustmentsUpload(rows) {
         }
     });
 
-    const { error } = await supabaseClient
-        .from('leixir_lab_store')
-        .upsert({ id: 'adjustments', payload: adjustmentMap });
+    localStorage.setItem('leixir_adj', JSON.stringify(adjustmentMap));
+    updateDashboard();
+    updateStatus(`✅ Loaded Adjustments (${empCount} employees)! Saving to Cloud...`);
 
-    if (error) {
-        alert("Supabase adjustments save error: " + error.message);
-        updateStatus("❌ Save Failed");
-    } else {
-        updateDashboard();
-        updateStatus(`✅ Adjustments Saved to Supabase!`);
+    if (supabaseClient) {
+        const { error } = await supabaseClient
+            .from('leixir_lab_store')
+            .upsert({ id: 'adjustments', payload: adjustmentMap });
+
+        if (error) {
+            updateStatus(`⚠️ Adjustments Saved Locally - Cloud Error: ${error.message}`);
+        } else {
+            updateStatus(`✅ Adjustments Saved to Supabase!`);
+        }
     }
 }
 
