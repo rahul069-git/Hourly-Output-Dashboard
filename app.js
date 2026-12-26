@@ -12,28 +12,24 @@ try {
 
 let productionData = [];
 let adjustmentMap = {}; 
-let processMasterMap = {}; // XLOOKUP mapping: { "RAW_PROCESS_LOWER": "CLEAN_PROCESS" }
+let processMasterMap = {};
 
 let dailyChartInstance = null;
 let hourlyChartInstance = null;
 const SHIFT_HOURS = [7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 0, 1, 2, 3, 4, 5, 6];
 
-// Clean process string: remove [R], [A], (R), (A) automatically if not found in XLOOKUP
 function cleanProcessName(rawProc) {
     if (!rawProc) return "";
     const trimmed = String(rawProc).trim();
     const key = trimmed.toLowerCase();
     
-    // 1. Check XLOOKUP Master Map first
     if (processMasterMap[key]) {
         return processMasterMap[key];
     }
     
-    // 2. Fallback: Automatically strip [R], [A], (R), (A) tags
     return trimmed.replace(/\s*[\[\(][RAra][\]\)]\s*/g, ' ').replace(/\s+/g, ' ').trim();
 }
 
-// Universal File Reader (Supports .xlsx, .xls, .csv + Excel Serial Dates)
 function parseFileToRows(file, callback) {
     const fileName = file.name.toLowerCase();
     if (fileName.endsWith('.xlsx') || fileName.endsWith('.xls')) {
@@ -43,7 +39,6 @@ function parseFileToRows(file, callback) {
                 const data = new Uint8Array(e.target.result);
                 const workbook = XLSX.read(data, { type: 'array', cellDates: false });
                 const firstSheet = workbook.Sheets[workbook.SheetNames[0]];
-                // Use raw: true so we can accurately decode Excel numeric date serials
                 const rows = XLSX.utils.sheet_to_json(firstSheet, { header: 1, raw: true, defval: '' });
                 callback(rows);
             } catch (err) {
@@ -116,9 +111,7 @@ function updateStatus(msg) {
     document.getElementById('syncStatus').textContent = msg;
 }
 
-// Load from Supabase (with LocalStorage backup so dashboard NEVER breaks)
 async function loadFromCloud() {
-    // Load local backup first for instant display
     try {
         const localProd = localStorage.getItem('leixir_prod');
         const localAdj = localStorage.getItem('leixir_adj');
@@ -161,11 +154,9 @@ async function loadFromCloud() {
     }
 }
 
-// Parse Excel Serial Date OR String Date
 function parseFlexibleDate(val) {
     if (val === null || val === undefined || val === '') return null;
     
-    // If Excel numeric serial date (e.g., 45651.35416)
     if (typeof val === 'number') {
         const utcDays = Math.floor(val - 25569);
         const utcValue = utcDays * 86400;
@@ -180,7 +171,6 @@ function parseFlexibleDate(val) {
     }
 
     const str = String(val).trim();
-    // Handle DD-MM-YYYY HH:MM:SS or DD/MM/YYYY HH:MM:SS
     const dmyMatch = str.match(/^(\d{1,2})[-/](\d{1,2})[-/](\d{4})(?:\s+(\d{1,2}):(\d{1,2})(?::(\d{1,2}))?)?/);
     if (dmyMatch) {
         const day = parseInt(dmyMatch[1], 10);
@@ -204,7 +194,6 @@ function parseFlexibleDate(val) {
     return null;
 }
 
-// Handle XLOOKUP / Process Master Upload (Col A = Raw Process with [R]/[A], Col B = Clean Process)
 async function handleMasterUpload(rows) {
     let count = 0;
     for (let i = 0; i < rows.length; i++) {
@@ -219,7 +208,6 @@ async function handleMasterUpload(rows) {
         count++;
     }
 
-    // Re-apply XLOOKUP cleaning on existing productionData
     productionData.forEach(item => {
         const raw = item.rawProcedure || item.procedure;
         item.procedure = cleanProcessName(raw);
@@ -244,31 +232,25 @@ async function handleMasterUpload(rows) {
     }
 }
 
-// Handle Procedure Tracker Upload (Auto-detects columns even if layout shifts slightly)
 async function handleProductionUpload(rows) {
     if (!rows || rows.length === 0) {
         alert("File empty hai!");
         return;
     }
 
-    // Default column indices for Procedure Tracker:
-    // Col A(0)=Procedure, Col B(1)=Booked Off, Col C(2)=Department, Col E(4)=Tech Name, Col F(5)=Case ID, Col K(10)=Units
-    let colProc = 0, colDate = 1, colDept = 2, colTech = 4, colCase = 5, colUnits = 10;
-    let startRow = 0;
+    const COL_PROC = 0;
+    const COL_DATE = 1;
+    const COL_DEPT = 2;
+    const COL_TECH = 4;
+    const COL_CASE = 5;
+    const COL_UNITS = 10;
 
-    // Auto-detect header row if present
+    let startRow = 0;
     for (let r = 0; r < Math.min(10, rows.length); r++) {
-        const rowStr = rows[r].map(c => String(c || '').toLowerCase().trim());
-        if (rowStr.includes('procedure') || rowStr.includes('booked off') || rowStr.includes('department')) {
+        const colA = String(rows[r][COL_PROC] || '').toLowerCase().trim();
+        const colE = String(rows[r][COL_TECH] || '').toLowerCase().trim();
+        if (colA === 'procedure' || colA === 'process' || colE.includes('tech')) {
             startRow = r + 1;
-            rowStr.forEach((h, idx) => {
-                if (h === 'procedure' || h === 'process') colProc = idx;
-                else if (h.includes('booked') || h.includes('date') || h.includes('time')) colDate = idx;
-                else if (h.includes('dept') || h.includes('department')) colDept = idx;
-                else if (h.includes('tech') || h.includes('employee') || h.includes('name')) colTech = idx;
-                else if (h.includes('case')) colCase = idx;
-                else if (h.includes('unit') || h.includes('qty')) colUnits = idx;
-            });
             break;
         }
     }
@@ -279,14 +261,14 @@ async function handleProductionUpload(rows) {
     let addedCount = 0;
     for (let i = startRow; i < rows.length; i++) {
         const row = rows[i];
-        if (!row || row.length <= Math.max(colProc, colDate, colTech)) continue;
+        if (!row || row.length <= COL_TECH) continue;
 
-        const rawProcedure = String(row[colProc] || '').trim();
-        const bookedOffVal = row[colDate];
-        const dept = String(row[colDept] || '').trim();
-        const techName = String(row[colTech] || '').trim();
-        const caseId = String(row[colCase] || i).trim();
-        const units = parseFloat(row[colUnits]) || 0;
+        const rawProcedure = String(row[COL_PROC] || '').trim();
+        const bookedOffVal = row[COL_DATE];
+        const dept = String(row[COL_DEPT] || '').trim();
+        const techName = String(row[COL_TECH] || '').trim();
+        const caseId = String(row[COL_CASE] || i).trim();
+        const units = parseFloat(row[COL_UNITS]) || 0;
 
         if (!bookedOffVal || !techName || !rawProcedure) continue;
         if (rawProcedure.toLowerCase() === 'procedure') continue;
@@ -294,7 +276,6 @@ async function handleProductionUpload(rows) {
         const dt = parseFlexibleDate(bookedOffVal);
         if (!dt) continue;
 
-        // 07:00 AM to Next Day 06:59 AM Shift Logic
         const shiftDateObj = new Date(dt);
         if (dt.getHours() < 7) {
             shiftDateObj.setDate(shiftDateObj.getDate() - 1);
@@ -321,7 +302,7 @@ async function handleProductionUpload(rows) {
     }
 
     if (addedCount === 0) {
-        alert("File mein valid records nahi mile! Check karein ki Col A mein Procedure, Col B mein Date/Time, Col E mein Technician aur Col K mein Units hain.");
+        alert("File mein valid records nahi mile! Check karein: A=Procedure, B=Booked Off, C=Dept, E=Tech Name, K=Units.");
         updateStatus("⚠️ No valid rows found in file");
         return;
     }
@@ -329,7 +310,7 @@ async function handleProductionUpload(rows) {
     productionData = Array.from(uniqueMap.values());
     localStorage.setItem('leixir_prod', JSON.stringify(productionData));
     refreshFiltersAndUI();
-    updateStatus(`✅ Loaded ${addedCount} rows! Saving to Supabase...`);
+    updateStatus(`✅ Loaded ${addedCount} rows (Tech Name = Col E)! Saving to Supabase...`);
 
     if (supabaseClient) {
         const { error } = await supabaseClient
@@ -344,7 +325,6 @@ async function handleProductionUpload(rows) {
     }
 }
 
-// Handle Adjustments Summary Upload (Headerless format)
 async function handleAdjustmentsUpload(rows) {
     let currentEmp = null;
     const newAdj = {};
@@ -360,7 +340,6 @@ async function handleAdjustmentsUpload(rows) {
 
         if (colA.startsWith('Powered by') || colA === '') continue;
 
-        // Employee Name Header Row (Col A has Name, Col B & C are empty)
         if (colA !== '' && colB === '' && colC === '') {
             currentEmp = colA;
             if (!newAdj[currentEmp]) {
@@ -370,13 +349,11 @@ async function handleAdjustmentsUpload(rows) {
             continue;
         }
 
-        // Blank/Total row after adjustment reasons (Col A & B are numeric, Col C is empty) -> Skip
         if (currentEmp && !isNaN(parseFloat(colA)) && !isNaN(parseFloat(colB)) && colC === '') {
             currentEmp = null;
             continue;
         }
 
-        // Adjustment reason row -> Add Col B (Units) & Col C (UTA)
         if (currentEmp && colA !== '' && !isNaN(parseFloat(colB))) {
             newAdj[currentEmp].units += parseFloat(colB) || 0;
             newAdj[currentEmp].uta += parseFloat(colC) || 0;
